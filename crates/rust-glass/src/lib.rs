@@ -42,6 +42,7 @@ pub mod color;
 pub mod context;
 pub mod geometry;
 pub(crate) mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
 pub mod icon;
 pub mod input;
@@ -50,6 +51,8 @@ pub mod paint;
 pub mod text;
 pub mod theme;
 pub mod ui;
+#[cfg(target_arch = "wasm32")]
+mod web;
 pub mod widgets;
 
 /// How to build an app with rust-glass, with examples for every part of the

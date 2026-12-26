@@ -57,30 +57,44 @@ impl Gpu {
         wgpu::Instance::new(desc.with_env())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
         low_power: bool,
     ) -> Result<Self, String> {
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: if low_power {
-                wgpu::PowerPreference::LowPower
-            } else {
-                wgpu::PowerPreference::HighPerformance
-            },
-            compatible_surface: surface,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no graphics adapter: {e}"))?;
+        pollster::block_on(Self::request(instance, surface, low_power))
+    }
+
+    /// Browsers hand out the device asynchronously, so this cannot block there.
+    pub async fn request(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        low_power: bool,
+    ) -> Result<Self, String> {
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: if low_power {
+                    wgpu::PowerPreference::LowPower
+                } else {
+                    wgpu::PowerPreference::HighPerformance
+                },
+                compatible_surface: surface,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("no graphics adapter: {e}"))?;
         let features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rust-glass"),
-            required_features: features,
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no graphics device: {e}"))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("rust-glass"),
+                required_features: features,
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("no graphics device: {e}"))?;
         Ok(Self { instance, adapter, device, queue })
     }
 

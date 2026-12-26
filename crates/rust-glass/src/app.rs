@@ -5,8 +5,9 @@
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -143,6 +144,9 @@ pub struct Options {
     /// Title bar background for the light and the dark theme. Windows 11
     /// only; elsewhere the system draws the title bar.
     pub title_bar_colors: Option<[Color; 2]>,
+    /// Font files to load besides the system fonts. Browsers have no system
+    /// fonts, so an app for the web needs at least one here.
+    pub fonts: Vec<Vec<u8>>,
 }
 
 impl Default for Options {
@@ -157,6 +161,7 @@ impl Default for Options {
             icon: None,
             title_bar_follows_theme: true,
             title_bar_colors: None,
+            fonts: Vec::new(),
         }
     }
 }
@@ -166,6 +171,11 @@ impl Default for Options {
 pub(crate) enum HostEvent {
     Access(accesskit_winit::Event),
     Wake,
+    /// The browser finished setting up the GPU.
+    #[cfg(target_arch = "wasm32")]
+    Ready,
+    #[cfg(target_arch = "wasm32")]
+    Paste(String),
 }
 
 impl From<accesskit_winit::Event> for HostEvent {
@@ -241,7 +251,11 @@ struct Host<A: App> {
     start: Instant,
     last: Instant,
     info: FrameInfo,
+    #[cfg(not(target_arch = "wasm32"))]
     clipboard: Option<arboard::Clipboard>,
+    /// Filled in by the GPU setup, which is asynchronous in browsers.
+    #[cfg(target_arch = "wasm32")]
+    pending: std::rc::Rc<std::cell::RefCell<Option<Result<Live, String>>>>,
     redraw: bool,
     was_animating: bool,
     error: Option<String>,
@@ -252,17 +266,52 @@ struct Host<A: App> {
     window_dark: Option<bool>,
 }
 
+/// A window that has no GPU yet.
+struct NewWindow {
+    window: Arc<Window>,
+    access: accesskit_winit::Adapter,
+    low_power: bool,
+    vsync: bool,
+}
+
+/// Connects a window to the GPU.
+async fn connect_gpu(new: NewWindow) -> Result<Live, String> {
+    let NewWindow { window, access, low_power, vsync } = new;
+    let instance = Gpu::instance();
+    let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+    let gpu = Gpu::request(instance, Some(&surface), low_power).await?;
+    let caps = surface.get_capabilities(&gpu.adapter);
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+        .unwrap_or(caps.formats[0]);
+    let size = window.inner_size();
+    let mut config = surface
+        .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
+        .ok_or("the surface is not supported by the adapter")?;
+    config.format = format;
+    config.present_mode = if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+    config.desired_maximum_frame_latency = 1;
+    surface.configure(&gpu.device, &config);
+    let renderer = Renderer::new(&gpu, format);
+    log::info!("rendering on {}", gpu.describe());
+    Ok(Live { window, gpu, surface, config, renderer, cursor: Cursor::Default, access, ime: None })
+}
+
 /// Opens a window and runs `app` until the window closes.
 ///
 /// # Errors
 ///
 /// Returns an error when the window or the GPU cannot be set up.
-pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
+pub fn run(mut options: Options, app: impl App + 'static) -> Result<(), String> {
     let start = Instant::now();
     let el = EventLoop::<HostEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut host = Host {
         app,
-        ctx: Context::new(),
+        ctx: Context::with_fonts(std::mem::take(&mut options.fonts)),
         options,
         live: None,
         proxy: el.create_proxy(),
@@ -270,7 +319,10 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         start,
         last: Instant::now(),
         info: FrameInfo::default(),
+        #[cfg(not(target_arch = "wasm32"))]
         clipboard: None,
+        #[cfg(target_arch = "wasm32")]
+        pending: Default::default(),
         redraw: true,
         was_animating: false,
         error: None,
@@ -279,15 +331,27 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         trace: Trace::open(),
         window_dark: None,
     };
-    el.run_app(&mut host).map_err(|e| e.to_string())?;
-    match host.error {
-        Some(e) => Err(e),
-        None => Ok(()),
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Returns at once; the browser drives the loop from here on.
+        use winit::platform::web::EventLoopExtWebSys;
+        el.spawn_app(host);
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        el.run_app(&mut host).map_err(|e| e.to_string())?;
+        match host.error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
 impl<A: App> Host<A> {
-    fn create(&mut self, el: &ActiveEventLoop) -> Result<Live, String> {
+    /// Opens the window and prepares the part of the setup that needs the
+    /// event loop. The GPU follows in [`connect_gpu`].
+    fn create(&mut self, el: &ActiveEventLoop) -> Result<NewWindow, String> {
         let o = &self.options;
         let attrs = Window::default_attributes()
             .with_title(&o.title)
@@ -295,6 +359,8 @@ impl<A: App> Host<A> {
             .with_min_inner_size(LogicalSize::new(o.min_size.0, o.min_size.1))
             // Shown after the first frame, so there is no flash.
             .with_visible(false);
+        #[cfg(target_arch = "wasm32")]
+        let attrs = crate::web::attach_canvas(attrs);
         let attrs = match &o.icon {
             Some(i) => match winit::window::Icon::from_rgba(i.rgba.clone(), i.width, i.height) {
                 Ok(icon) => attrs.with_window_icon(Some(icon)),
@@ -306,35 +372,42 @@ impl<A: App> Host<A> {
             None => attrs,
         };
         let window = Arc::new(el.create_window(attrs).map_err(|e| e.to_string())?);
+        #[cfg(target_arch = "wasm32")]
+        crate::web::follow_page_size(&window);
         let proxy = self.proxy.clone();
         self.ctx.set_waker(Waker(Arc::new(move || {
             let _ = proxy.send_event(HostEvent::Wake);
         })));
         // Must exist before the window is shown.
         let access = accesskit_winit::Adapter::with_event_loop_proxy(el, &window, self.proxy.clone());
+        #[cfg(not(target_arch = "wasm32"))]
         fit_on_screen(&window);
-        let instance = Gpu::instance();
-        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
-        let gpu = Gpu::new(instance, Some(&surface), o.low_power)?;
-        let caps = surface.get_capabilities(&gpu.adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-            .unwrap_or(caps.formats[0]);
-        let size = window.inner_size();
-        let mut config = surface
-            .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
-            .ok_or("the surface is not supported by the adapter")?;
-        config.format = format;
-        config.present_mode =
-            if o.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
-        config.desired_maximum_frame_latency = 1;
-        surface.configure(&gpu.device, &config);
-        let renderer = Renderer::new(&gpu, format);
-        log::info!("rendering on {}", gpu.describe());
-        Ok(Live { window, gpu, surface, config, renderer, cursor: Cursor::Default, access, ime: None })
+        Ok(NewWindow { window, access, low_power: o.low_power, vsync: o.vsync })
+    }
+
+    /// Draws the first frame once the GPU is there.
+    fn start(&mut self, el: &ActiveEventLoop, live: Result<Live, String>) {
+        match live {
+            Ok(l) => {
+                self.app.window_created(&l.window);
+                self.live = Some(l);
+                self.app.setup(&mut self.ctx);
+                self.frame();
+                if let Some(l) = &self.live
+                    && self.options.visible
+                {
+                    l.window.set_visible(true);
+                }
+                self.redraw = true;
+                self.run_commands(el);
+            }
+            Err(e) => {
+                #[cfg(target_arch = "wasm32")]
+                crate::web::show_error(&e);
+                self.error = Some(e);
+                el.exit();
+            }
+        }
     }
 
     fn frame(&mut self) {
@@ -492,9 +565,13 @@ impl<A: App> Host<A> {
         for c in std::mem::take(&mut self.ctx.host_commands) {
             match c {
                 HostCommand::Copy(s) => {
+                    #[cfg(target_arch = "wasm32")]
+                    crate::web::copy(&s);
+                    #[cfg(not(target_arch = "wasm32"))]
                     if self.clipboard.is_none() {
                         self.clipboard = arboard::Clipboard::new().ok();
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some(cb) = &mut self.clipboard {
                         let _ = cb.set_text(s);
                     }
@@ -544,11 +621,29 @@ impl<A: App> Host<A> {
 }
 
 impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
-    fn user_event(&mut self, _: &ActiveEventLoop, ev: HostEvent) {
+    fn user_event(
+        &mut self,
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused))] el: &ActiveEventLoop,
+        ev: HostEvent,
+    ) {
         use accesskit_winit::WindowEvent as W;
         let ev = match ev {
             HostEvent::Access(ev) => ev,
             HostEvent::Wake => {
+                self.redraw = true;
+                return;
+            }
+            #[cfg(target_arch = "wasm32")]
+            HostEvent::Ready => {
+                let done = self.pending.borrow_mut().take();
+                if let Some(live) = done {
+                    self.start(el, live);
+                }
+                return;
+            }
+            #[cfg(target_arch = "wasm32")]
+            HostEvent::Paste(t) => {
+                self.events.push(Event::Paste(t));
                 self.redraw = true;
                 return;
             }
@@ -569,24 +664,20 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         if self.live.is_some() {
             return;
         }
-        match self.create(el) {
-            Ok(l) => {
-                self.app.window_created(&l.window);
-                self.live = Some(l);
-                self.app.setup(&mut self.ctx);
-                self.frame();
-                if let Some(l) = &self.live
-                    && self.options.visible
-                {
-                    l.window.set_visible(true);
-                }
-                self.redraw = true;
-                self.run_commands(el);
-            }
-            Err(e) => {
-                self.error = Some(e);
-                el.exit();
-            }
+        let new = match self.create(el) {
+            Ok(new) => new,
+            Err(e) => return self.start(el, Err(e)),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.start(el, pollster::block_on(connect_gpu(new)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (pending, proxy) = (self.pending.clone(), self.proxy.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let live = connect_gpu(new).await;
+                *pending.borrow_mut() = Some(live);
+                let _ = proxy.send_event(HostEvent::Ready);
+            });
         }
     }
 
@@ -662,9 +753,13 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                 let m = self.ctx.input.modifiers;
                 if let Some(k) = self.key(&event.logical_key) {
                     if k == Key::Char('v') && m.command {
+                        #[cfg(target_arch = "wasm32")]
+                        crate::web::paste(self.proxy.clone());
+                        #[cfg(not(target_arch = "wasm32"))]
                         if self.clipboard.is_none() {
                             self.clipboard = arboard::Clipboard::new().ok();
                         }
+                        #[cfg(not(target_arch = "wasm32"))]
                         if let Some(t) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
                             self.events.push(Event::Paste(t));
                         }
@@ -732,6 +827,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
 }
 
 /// Center the window on its monitor, smaller if it would not fit.
+#[cfg(not(target_arch = "wasm32"))]
 fn fit_on_screen(window: &Window) {
     let Some(m) = window.current_monitor().or_else(|| window.primary_monitor()) else { return };
     let (area, at) = (m.size(), m.position());
@@ -756,7 +852,9 @@ fn open_url(u: &str) {
     let r = std::process::Command::new("explorer").arg(u).spawn();
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(u).spawn();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_arch = "wasm32")]
+    let r = crate::web::open_url(u);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_arch = "wasm32")))]
     let r = std::process::Command::new("xdg-open").arg(u).spawn();
     if let Err(e) = r {
         log::warn!("could not open {u}: {e}");

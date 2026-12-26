@@ -255,8 +255,17 @@ impl Default for TextEngine {
 impl TextEngine {
     /// Loads the system fonts and picks the interface font of the platform.
     pub fn new() -> Self {
+        Self::with_fonts(Vec::new())
+    }
+
+    /// Like [`Self::new`], with more font files to pick from. Browsers have no
+    /// system fonts, so there at least one is needed.
+    pub fn with_fonts(fonts: Vec<Vec<u8>>) -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        for font in fonts {
+            db.load_font_data(font);
+        }
         let has =
             |db: &fontdb::Database, name: &str| db.faces().any(|f| f.families.iter().any(|x| x.0 == name));
         let pick =

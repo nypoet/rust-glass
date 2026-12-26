@@ -354,11 +354,15 @@ impl Default for Context {
 impl Context {
     /// Creates the state of a window with the default theme.
     pub fn new() -> Self {
+        Self::with_fonts(Vec::new())
+    }
+
+    pub(crate) fn with_fonts(fonts: Vec<Vec<u8>>) -> Self {
         Self {
             input: Input::new(),
             theme: Theme::default(),
             paint: Paint::default(),
-            text: TextEngine::new(),
+            text: TextEngine::with_fonts(fonts),
             time: 0.0,
             dt: 0.0,
             frame: 0,
