@@ -40,6 +40,12 @@ pub(crate) fn follow_page_size(window: &Window) {
     }
 }
 
+/// Whether the browser runs on a Mac or an iPad, where shortcuts use the Command key.
+pub(crate) fn is_apple() -> bool {
+    let platform = web_sys::window().and_then(|w| w.navigator().platform().ok());
+    platform.is_some_and(|p| ["Mac", "iPad", "iPhone"].iter().any(|name| p.starts_with(name)))
+}
+
 pub(crate) fn copy(text: &str) {
     if let Some(w) = web_sys::window() {
         let done = w.navigator().clipboard().write_text(text);

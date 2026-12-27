@@ -742,11 +742,15 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
+                #[cfg(target_arch = "wasm32")]
+                let command = s.control_key() || (s.super_key() && crate::web::is_apple());
+                #[cfg(not(target_arch = "wasm32"))]
+                let command = if cfg!(target_os = "macos") { s.super_key() } else { s.control_key() };
                 self.events.push(Event::Modifiers(Modifiers {
                     shift: s.shift_key(),
                     ctrl: s.control_key(),
                     alt: s.alt_key(),
-                    command: if cfg!(target_os = "macos") { s.super_key() } else { s.control_key() },
+                    command,
                 }));
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {

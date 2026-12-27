@@ -7,6 +7,7 @@ All notable changes are listed here. Format: Keep a Changelog.
 ### Added
 - Apps can be built for `wasm32-unknown-unknown` and run in browsers with WebGPU. The app draws on the canvas with the id `rust-glass`, or adds one that fills the page. `headless` is not available there.
 - `Options::fonts` and `TextEngine::with_fonts` load font files besides the system fonts. Browsers have none, so an app for the web needs at least one.
+- In a browser on a Mac or an iPad, shortcuts such as paste also work with the Command key.
 
 ## [0.4.0] - 2026-11-28
 
